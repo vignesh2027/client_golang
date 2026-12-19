@@ -16,6 +16,7 @@ package promhttp
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1880,4 +1881,305 @@ func TestCoalesceGatherCallersGetDistinctSlices(t *testing.T) {
 	if r2.mfs[0] == nil {
 		t.Error("callers share a slice backing array; each caller must get its own copy")
 	}
+}
+
+type requestCtxKey struct{}
+
+// ctxAwareGatherer records how it was called.
+type ctxAwareGatherer struct {
+	gatherCalls    atomic.Int32
+	gatherCtxCalls atomic.Int32
+	value          atomic.Value
+	err            error
+}
+
+func (g *ctxAwareGatherer) Gather() ([]*dto.MetricFamily, error) {
+	g.gatherCalls.Add(1)
+	return nil, g.err
+}
+
+func (g *ctxAwareGatherer) GatherWithContext(ctx context.Context) ([]*dto.MetricFamily, error) {
+	g.gatherCtxCalls.Add(1)
+	if v, ok := ctx.Value(requestCtxKey{}).(string); ok {
+		g.value.Store(v)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, g.err
+}
+
+func TestHandlerPropagateRequestContext(t *testing.T) {
+	canceledCtx := func() context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	tagged := context.WithValue(context.Background(), requestCtxKey{}, "tagged")
+
+	for _, tc := range []struct {
+		name          string
+		opts          HandlerOpts
+		ctx           context.Context
+		gathererErr   error
+		wantGather    int32
+		wantGatherCtx int32
+		wantValue     string
+		wantStatus    int
+		wantLog       string
+		// wantGatherErrCount is the value of the "gathering" error counter.
+		wantGatherErrCount float64
+	}{
+		{
+			name:       "off by default",
+			ctx:        tagged,
+			wantGather: 1,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:          "on passes the request context",
+			opts:          HandlerOpts{PropagateRequestContext: true},
+			ctx:           tagged,
+			wantGatherCtx: 1,
+			wantValue:     "tagged",
+			wantStatus:    http.StatusOK,
+		},
+		{
+			name:          "on, canceled request",
+			opts:          HandlerOpts{PropagateRequestContext: true},
+			ctx:           canceledCtx(),
+			wantGatherCtx: 1,
+			wantStatus:    http.StatusServiceUnavailable,
+			wantLog:       "gathering metrics aborted: context canceled\n",
+		},
+		{
+			name:       "off, canceled request is not looked at",
+			ctx:        canceledCtx(),
+			wantGather: 1,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:          "on, canceled request with PanicOnError",
+			opts:          HandlerOpts{PropagateRequestContext: true, ErrorHandling: PanicOnError},
+			ctx:           canceledCtx(),
+			wantGatherCtx: 1,
+			wantStatus:    http.StatusServiceUnavailable,
+			wantLog:       "gathering metrics aborted: context canceled\n",
+		},
+		{
+			name:          "on, canceled request with ContinueOnError",
+			opts:          HandlerOpts{PropagateRequestContext: true, ErrorHandling: ContinueOnError},
+			ctx:           canceledCtx(),
+			wantGatherCtx: 1,
+			wantStatus:    http.StatusServiceUnavailable,
+			wantLog:       "gathering metrics aborted: context canceled\n",
+		},
+		{
+			name:               "on, other error is handled as before",
+			opts:               HandlerOpts{PropagateRequestContext: true},
+			ctx:                tagged,
+			gathererErr:        errors.New("boom"),
+			wantGatherCtx:      1,
+			wantValue:          "tagged",
+			wantStatus:         http.StatusInternalServerError,
+			wantLog:            "error gathering metrics: boom\n",
+			wantGatherErrCount: 1,
+		},
+		{
+			name:               "on, canceled request but unrelated error",
+			opts:               HandlerOpts{PropagateRequestContext: true},
+			ctx:                canceledCtx(),
+			gathererErr:        errors.New("boom"),
+			wantGatherCtx:      1,
+			wantStatus:         http.StatusServiceUnavailable,
+			wantLog:            "gathering metrics aborted: context canceled\n",
+			wantGatherErrCount: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &ctxAwareGatherer{err: tc.gathererErr}
+			var logBuf bytes.Buffer
+			tc.opts.ErrorLog = log.New(&logBuf, "", 0)
+			reg := prometheus.NewRegistry()
+			tc.opts.Registry = reg
+			handler := HandlerFor(g, tc.opts)
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(tc.ctx)
+			req.Header.Add(acceptHeader, acceptTextPlain)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if got := rec.Code; got != tc.wantStatus {
+				t.Errorf("got HTTP status code %d, want %d", got, tc.wantStatus)
+			}
+			if got := g.gatherCalls.Load(); got != tc.wantGather {
+				t.Errorf("got %d Gather calls, want %d", got, tc.wantGather)
+			}
+			if got := g.gatherCtxCalls.Load(); got != tc.wantGatherCtx {
+				t.Errorf("got %d GatherWithContext calls, want %d", got, tc.wantGatherCtx)
+			}
+			if got, _ := g.value.Load().(string); got != tc.wantValue {
+				t.Errorf("gatherer saw context value %q, want %q", got, tc.wantValue)
+			}
+			if got := logBuf.String(); got != tc.wantLog {
+				t.Errorf("got log %q, want %q", got, tc.wantLog)
+			}
+
+			mfs, err := reg.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotErrCount float64
+			for _, mf := range mfs {
+				if mf.GetName() != "promhttp_metric_handler_errors_total" {
+					continue
+				}
+				for _, m := range mf.GetMetric() {
+					if m.GetLabel()[0].GetValue() == "gathering" {
+						gotErrCount = m.GetCounter().GetValue()
+					}
+				}
+			}
+			if gotErrCount != tc.wantGatherErrCount {
+				t.Errorf("got gathering error count %v, want %v", gotErrCount, tc.wantGatherErrCount)
+			}
+		})
+	}
+}
+
+func TestHandlerPropagateRequestContextPlainGatherer(t *testing.T) {
+	// A Gatherer without context support serves the same bytes with the
+	// option on and off, even if the request context is done.
+	newReg := func() *prometheus.Registry {
+		reg := prometheus.NewRegistry()
+		reg.MustRegister(prometheus.NewCounter(prometheus.CounterOpts{Name: "plain_total", Help: "Help."}))
+		return reg
+	}
+	plain := func(reg *prometheus.Registry) prometheus.Gatherer {
+		// Hides the context aware method of the Registry.
+		return prometheus.GathererFunc(reg.Gather)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var bodies []string
+	for _, propagate := range []bool{false, true} {
+		handler := HandlerFor(plain(newReg()), HandlerOpts{PropagateRequestContext: propagate})
+		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+		req.Header.Add(acceptHeader, acceptTextPlain)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("propagate=%v: got HTTP status code %d, want %d", propagate, rec.Code, http.StatusOK)
+		}
+		bodies = append(bodies, rec.Body.String())
+	}
+	if bodies[0] != bodies[1] || !strings.Contains(bodies[0], "plain_total 0") {
+		t.Errorf("got bodies %q, want two equal bodies containing the metric", bodies)
+	}
+}
+
+func TestHandlerPropagateRequestContextRegistry(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	for _, tc := range []struct {
+		name string
+		opts HandlerOpts
+		// request builds the request and the function that ends it.
+		request    func() (*http.Request, func())
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name: "client goes away",
+			opts: HandlerOpts{PropagateRequestContext: true, ErrorHandling: PanicOnError},
+			request: func() (*http.Request, func()) {
+				ctx, cancel := context.WithCancel(context.Background())
+				return httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx), cancel
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   "context canceled\n",
+		},
+		{
+			name: "Timeout stops the gathering",
+			opts: HandlerOpts{PropagateRequestContext: true, Timeout: 20 * time.Millisecond},
+			request: func() (*http.Request, func()) {
+				return httptest.NewRequest(http.MethodGet, "/", nil), func() {}
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   "Exceeded configured timeout of 20ms.\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			c := blockingCollector{Block: make(chan struct{}), CollectStarted: make(chan struct{}, 1)}
+			reg.MustRegister(c)
+			handler := HandlerFor(reg, tc.opts)
+
+			req, end := tc.request()
+			req.Header.Add(acceptHeader, acceptTextPlain)
+			rec := httptest.NewRecorder()
+			handlerDone := make(chan struct{})
+			go func() {
+				defer close(handlerDone)
+				handler.ServeHTTP(rec, req)
+			}()
+			<-c.CollectStarted
+			end()
+
+			select {
+			case <-handlerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler did not return while a Collect was still running")
+			}
+			if got := rec.Code; got != tc.wantStatus {
+				t.Errorf("got HTTP status code %d, want %d", got, tc.wantStatus)
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Errorf("got body %q, want %q", got, tc.wantBody)
+			}
+			close(c.Block) // To not leak a goroutine.
+		})
+	}
+}
+
+func TestHandlerForTransactionalPropagateRequestContext(t *testing.T) {
+	g := &ctxAwareTransactional{}
+	handler := HandlerForTransactional(g, HandlerOpts{PropagateRequestContext: true})
+	ctx := context.WithValue(context.Background(), requestCtxKey{}, "tagged")
+	req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+	req.Header.Add(acceptHeader, acceptTextPlain)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	if g.gatherCalls != 0 || g.gatherCtxCalls != 1 || g.doneCalls != 1 || g.value != "tagged" {
+		t.Errorf("got %+v, want one GatherWithContext call with value tagged, one done call and no Gather call", g)
+	}
+}
+
+func TestCoalesceGatherDoesNotPropagateRequestContext(t *testing.T) {
+	g := &ctxAwareGatherer{}
+	handler := HandlerFor(g, HandlerOpts{PropagateRequestContext: true, CoalesceGather: true})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Add(acceptHeader, acceptTextPlain)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	if g.gatherCalls.Load() != 1 || g.gatherCtxCalls.Load() != 0 {
+		t.Errorf("got %d Gather and %d GatherWithContext calls, want 1 and 0", g.gatherCalls.Load(), g.gatherCtxCalls.Load())
+	}
+}
+
+type ctxAwareTransactional struct {
+	gatherCalls, gatherCtxCalls, doneCalls int
+	value                                  string
+}
+
+func (g *ctxAwareTransactional) Gather() ([]*dto.MetricFamily, func(), error) {
+	g.gatherCalls++
+	return nil, func() { g.doneCalls++ }, nil
+}
+
+func (g *ctxAwareTransactional) GatherWithContext(ctx context.Context) ([]*dto.MetricFamily, func(), error) {
+	g.gatherCtxCalls++
+	g.value, _ = ctx.Value(requestCtxKey{}).(string)
+	return nil, func() { g.doneCalls++ }, nil
 }

@@ -301,9 +301,29 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 				return
 			}
 		}
-		mfs, done, err := reg.Gather()
+		var (
+			mfs  []*dto.MetricFamily
+			done func()
+			err  error
+		)
+		if opts.PropagateRequestContext {
+			mfs, done, err = prometheus.TransactionalGatherWithContext(req.Context(), reg)
+		} else {
+			mfs, done, err = reg.Gather()
+		}
 		defer done()
 		if err != nil {
+			if opts.PropagateRequestContext && requestContextDone(req, err) {
+				// The request was canceled or timed out while
+				// gathering. This is not a failure of the
+				// Gatherer, so ErrorHandling does not apply and
+				// the error counter is left alone.
+				if opts.ErrorLog != nil {
+					opts.ErrorLog.Println("gathering metrics aborted:", err)
+				}
+				http.Error(rsp, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
 			if opts.ErrorLog != nil {
 				opts.ErrorLog.Println("error gathering metrics:", err)
 			}
@@ -433,6 +453,13 @@ func HandlerForTransactional(reg prometheus.TransactionalGatherer, opts HandlerO
 		"Exceeded configured timeout of %v.\n",
 		opts.Timeout,
 	))
+}
+
+// requestContextDone returns true if the context of req is done and err is
+// caused by it.
+func requestContextDone(req *http.Request, err error) bool {
+	ctxErr := req.Context().Err()
+	return ctxErr != nil && errors.Is(err, ctxErr)
 }
 
 // InstrumentMetricHandler is usually used with an http.Handler returned by the
@@ -602,6 +629,27 @@ type HandlerOpts struct {
 	// NOTE: This option is experimental and may change or be removed in a
 	// future release.
 	CoalesceGather bool
+	// PropagateRequestContext, if true, makes the handler gather with the
+	// context of the HTTP request if the Gatherer implements
+	// prometheus.GathererWithContext (or, for HandlerForTransactional,
+	// prometheus.TransactionalGathererWithContext). Registry and Gatherers
+	// do. The context is done when the client goes away, when the server
+	// shuts the request down and, if Timeout is set, when the Timeout has
+	// passed. A gather that is stopped that way does not run the remaining
+	// Collectors, and the handler responds with 503 Service Unavailable. This
+	// is not counted in the error counter that Registry enables, is not
+	// subject to ErrorHandling (PanicOnError does not panic) and is only
+	// logged to ErrorLog. Values stored in the request context, for example by
+	// middleware, are visible to a custom GathererWithContext.
+	//
+	// It is off by default because a type that embeds a Registry and
+	// overrides only Gather would otherwise have the override bypassed by the
+	// promoted GatherWithContext method. With the default, Gather is called
+	// exactly as before. A Gatherer that does not implement the context aware
+	// interface is called with Gather in either case, and CoalesceGather
+	// always calls Gather, because its result is shared between requests and
+	// must not depend on the context of the request that started it.
+	PropagateRequestContext bool
 	// If handling a request takes longer than Timeout, it is responded to
 	// with 503 ServiceUnavailable and a suitable Message. No timeout is
 	// applied if Timeout is 0 or negative. Note that with the current
@@ -611,7 +659,9 @@ type HandlerOpts struct {
 	// running in the background (with the eventual result to be thrown
 	// away). When CoalesceGather is enabled, only one such background Gather
 	// can be in flight at a time. It is also recommended to implement a
-	// separate timeout in potentially slow Collectors.
+	// separate timeout in potentially slow Collectors. With
+	// PropagateRequestContext, reaching the timeout also stops the gathering,
+	// as far as the Gatherer supports that, see there.
 	Timeout time.Duration
 	// If true, the experimental OpenMetrics encoding is added to the
 	// possible options during content negotiation. Note that Prometheus
