@@ -18,11 +18,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -331,6 +333,10 @@ func (m *mockStorage) Store(req *http.Request, msgType WriteMessageType, mode Wr
 	return w, nil
 }
 
+// ignoreSentStats ignores the statistics that API.Write computes on the client side,
+// for tests that only compare what the Receiver reported.
+var ignoreSentStats = cmpopts.IgnoreFields(WriteResponseStats{}, "Attempts", "PayloadBytes", "CompressedPayloadBytes")
+
 func testV2() *writev2.Request {
 	s := writev2.NewSymbolTable()
 	return &writev2.Request{
@@ -431,7 +437,7 @@ func TestRemoteAPI_Write_WithHandler(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if diff := cmp.Diff(stats(req), s, cmpopts.IgnoreUnexported(WriteResponseStats{})); diff != "" {
+		if diff := cmp.Diff(stats(req), s, cmpopts.IgnoreUnexported(WriteResponseStats{}), ignoreSentStats); diff != "" {
 			t.Fatal("unexpected stats", diff)
 		}
 		if len(mStore.v2Reqs) != 1 {
@@ -470,7 +476,7 @@ func TestRemoteAPI_Write_WithHandler(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if diff := cmp.Diff(stats(req), s, cmpopts.IgnoreUnexported(WriteResponseStats{})); diff != "" {
+				if diff := cmp.Diff(stats(req), s, cmpopts.IgnoreUnexported(WriteResponseStats{}), ignoreSentStats); diff != "" {
 					t.Fatal("unexpected stats", diff)
 				}
 				if len(mStore.modes) != 1 || mStore.modes[0] != mode {
@@ -1051,4 +1057,575 @@ func TestSnappyDecodeMiddleware(t *testing.T) {
 			t.Fatalf("expected error message about corrupt input, got: %s", body)
 		}
 	})
+}
+
+// scriptedStep is one response of a scriptedTransport.
+type scriptedStep struct {
+	status     int
+	retryAfter string
+	samples    int   // Written in the X-Prometheus-Remote-Write-Samples-Written header, if non-zero.
+	err        error // Fails the round trip like a network error would.
+}
+
+// scriptedTransport answers requests with the given steps in order, repeating the
+// last one, and records what it was sent. It does not use the network, so it also
+// works inside a synctest bubble.
+type scriptedTransport struct {
+	mu      sync.Mutex
+	steps   []scriptedStep
+	bodies  [][]byte // Decompressed request bodies.
+	sizes   []int    // Request body sizes as sent, so compressed.
+	retries []string // Retry-Attempt request headers.
+}
+
+func (s *scriptedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	compressed, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	body, err := snappy.Decode(nil, compressed)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	step := s.steps[min(len(s.bodies), len(s.steps)-1)]
+	s.bodies = append(s.bodies, body)
+	s.sizes = append(s.sizes, len(compressed))
+	s.retries = append(s.retries, r.Header.Get("Retry-Attempt"))
+	if step.err != nil {
+		return nil, step.err
+	}
+	h := http.Header{}
+	if step.retryAfter != "" {
+		h.Set("Retry-After", step.retryAfter)
+	}
+	if step.samples > 0 {
+		h.Set(writtenSamplesHeader, strconv.Itoa(step.samples))
+	}
+	return &http.Response{
+		StatusCode: step.status,
+		Status:     strconv.Itoa(step.status) + " " + http.StatusText(step.status),
+		Header:     h,
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    r,
+	}, nil
+}
+
+// seriesRequest returns a v2 request with n series with a sample each.
+func seriesRequest(n int) *writev2.Request {
+	st := writev2.NewSymbolTable()
+	req := &writev2.Request{}
+	for i := range n {
+		req.Timeseries = append(req.Timeseries, &writev2.TimeSeries{
+			LabelsRefs: st.SymbolizeLabels([]string{"__name__", "metric", "idx", strconv.Itoa(i)}, nil),
+			Samples:    []*writev2.Sample{{Value: float64(i), Timestamp: int64(1000 + i)}},
+		})
+	}
+	req.Symbols = st.Symbols()
+	return req
+}
+
+func scriptedAPI(t testing.TB, steps []scriptedStep, backoff BackoffConfig, opts ...APIOption) (*API, *scriptedTransport) {
+	t.Helper()
+	tr := &scriptedTransport{steps: steps}
+	api, err := NewAPI("http://remote.example", append([]APIOption{
+		WithAPIHTTPClient(&http.Client{Transport: tr}),
+		WithAPIBackoff(backoff),
+	}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return api, tr
+}
+
+func decodedSeries(t testing.TB, body []byte) int {
+	t.Helper()
+	var req writev2.Request
+	if err := proto.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	return len(req.Timeseries)
+}
+
+func TestRemoteAPI_Write_SentStats(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		msgType WriteMessageType
+		msg     proto.Message
+		status  int
+	}{
+		{name: "v2", msgType: WriteV2MessageType, msg: seriesRequest(7), status: http.StatusNoContent},
+		{name: "v1 generic proto", msgType: WriteV1MessageType, msg: timestamppb.New(time.Unix(123, 456)), status: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, tr := scriptedAPI(t, []scriptedStep{{status: tc.status, samples: 7}}, BackoffConfig{})
+
+			stats, err := api.Write(context.Background(), tc.msgType, WriteModeNone, tc.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			encoded, err := proto.Marshal(tc.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stats.Attempts != 1 {
+				t.Fatalf("expected 1 attempt, got %d", stats.Attempts)
+			}
+			if stats.PayloadBytes != len(encoded) {
+				t.Fatalf("expected %d payload bytes, got %d", len(encoded), stats.PayloadBytes)
+			}
+			if want := len(snappy.Encode(nil, encoded)); stats.CompressedPayloadBytes != want {
+				t.Fatalf("expected %d compressed payload bytes, got %d", want, stats.CompressedPayloadBytes)
+			}
+			if len(tr.sizes) != 1 || stats.CompressedPayloadBytes != tr.sizes[0] {
+				t.Fatalf("compressed payload bytes %d do not match the %v bytes on the wire", stats.CompressedPayloadBytes, tr.sizes)
+			}
+		})
+	}
+
+	t.Run("failed write still reports what was sent", func(t *testing.T) {
+		api, _ := scriptedAPI(t, []scriptedStep{{status: http.StatusBadRequest}}, BackoffConfig{})
+
+		req := seriesRequest(3)
+		stats, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, req)
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if stats.Attempts != 1 || stats.PayloadBytes != proto.Size(req) || stats.CompressedPayloadBytes == 0 {
+			t.Fatalf("unexpected stats after a rejected write: %+v", stats)
+		}
+	})
+}
+
+func TestWriteResponseStats_AddSentStats(t *testing.T) {
+	s := WriteResponseStats{Attempts: 1, PayloadBytes: 100, CompressedPayloadBytes: 40}
+	s.Add(WriteResponseStats{Attempts: 1, PayloadBytes: 60, CompressedPayloadBytes: 25})
+	if want := (WriteResponseStats{Attempts: 2, PayloadBytes: 60, CompressedPayloadBytes: 25}); s != want {
+		t.Fatalf("expected %+v, got %+v", want, s)
+	}
+
+	// Stats from a Receiver do not carry sent sizes and must not clear them.
+	s.Add(WriteResponseStats{Samples: 5})
+	if want := (WriteResponseStats{Attempts: 2, Samples: 5, PayloadBytes: 60, CompressedPayloadBytes: 25}); s != want {
+		t.Fatalf("expected %+v, got %+v", want, s)
+	}
+}
+
+func TestRemoteAPI_Write_RetryHook(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const backoff = 10 * time.Millisecond
+		api, tr := scriptedAPI(t, []scriptedStep{
+			{status: http.StatusInternalServerError},
+			{status: http.StatusTooManyRequests, retryAfter: "2"},
+			{status: http.StatusNoContent, samples: 3},
+		}, BackoffConfig{Min: backoff, Max: backoff, MaxRetries: 5})
+
+		var (
+			infos     []RetryInfo
+			callbacks []error
+		)
+		start := time.Now()
+		stats, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(3),
+			WithWriteRetryCallback(func(err error) { callbacks = append(callbacks, err) }),
+			WithWriteRetryHook(func(i RetryInfo) { infos = append(infos, i) }),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(infos) != 2 {
+			t.Fatalf("expected 2 retry hook calls, got %+v", infos)
+		}
+		// The hook reports the delay Write really waits, Retry-After included.
+		for i, want := range []struct {
+			status     int
+			retryAfter time.Duration
+			delay      time.Duration
+		}{
+			{http.StatusInternalServerError, 0, backoff},
+			{http.StatusTooManyRequests, 2 * time.Second, 2*time.Second + backoff},
+		} {
+			got := infos[i]
+			if got.Retry != i+1 || got.StatusCode != want.status || got.RetryAfter != want.retryAfter || got.Delay != want.delay {
+				t.Fatalf("retry %d: unexpected info %+v, want %+v", i+1, got, want)
+			}
+			if got.Err == nil || !strings.Contains(got.Err.Error(), strconv.Itoa(want.status)) {
+				t.Fatalf("retry %d: expected an error mentioning the status, got %v", i+1, got.Err)
+			}
+			// The existing callback keeps getting the very same error.
+			if !errors.Is(callbacks[i], got.Err) {
+				t.Fatalf("retry %d: callback got %v, hook got %v", i+1, callbacks[i], got.Err)
+			}
+		}
+		if want := infos[0].Delay + infos[1].Delay; time.Since(start) != want {
+			t.Fatalf("expected Write to wait %v in total, waited %v", want, time.Since(start))
+		}
+		if want := []string{"", "1", "2"}; !cmp.Equal(tr.retries, want) {
+			t.Fatalf("expected Retry-Attempt headers %q, got %q", want, tr.retries)
+		}
+		if stats.Attempts != 3 || stats.Samples != 3 {
+			t.Fatalf("unexpected stats %+v", stats)
+		}
+	})
+
+	t.Run("network error has no status code", func(t *testing.T) {
+		netErr := errors.New("connection refused")
+		api, _ := scriptedAPI(t, []scriptedStep{{err: netErr}}, BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 1})
+
+		var infos []RetryInfo
+		_, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(1),
+			WithWriteRetryHook(func(i RetryInfo) { infos = append(infos, i) }),
+		)
+		if err == nil || !strings.Contains(err.Error(), netErr.Error()) {
+			t.Fatalf("expected %v, got %v", netErr, err)
+		}
+		if len(infos) != 1 || infos[0].StatusCode != 0 || infos[0].RetryAfter != 0 || !errors.Is(infos[0].Err, netErr) {
+			t.Fatalf("unexpected retry infos %+v", infos)
+		}
+	})
+
+	t.Run("not invoked for a non retryable status", func(t *testing.T) {
+		api, _ := scriptedAPI(t, []scriptedStep{{status: http.StatusBadRequest}}, BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 3})
+
+		_, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(1),
+			WithWriteRetryHook(func(i RetryInfo) { t.Errorf("unexpected retry hook call %+v", i) }),
+		)
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+
+	t.Run("context canceled during backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			api, tr := scriptedAPI(t, []scriptedStep{{status: http.StatusServiceUnavailable}}, BackoffConfig{Min: time.Minute, Max: time.Minute, MaxRetries: 3})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var hooks int
+			stats, err := api.Write(ctx, WriteV2MessageType, WriteModeNone, seriesRequest(2),
+				WithWriteRetryHook(func(i RetryInfo) {
+					hooks++
+					if i.Delay < time.Minute {
+						t.Errorf("expected the real backoff in the hook, got %v", i.Delay)
+					}
+					cancel()
+				}),
+				WithWriteRefresh(func(int) (any, error) {
+					t.Error("refresh must not run once the context is done")
+					return nil, ErrNothingToSend
+				}),
+			)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+			if hooks != 1 || len(tr.bodies) != 1 {
+				t.Fatalf("expected 1 hook call and 1 request, got %d and %d", hooks, len(tr.bodies))
+			}
+			if stats.Attempts != 1 || stats.CompressedPayloadBytes != tr.sizes[0] {
+				t.Fatalf("expected the stats of the first attempt, got %+v", stats)
+			}
+		})
+	})
+}
+
+func TestRemoteAPI_Write_Refresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, tr := scriptedAPI(t, []scriptedStep{
+			{status: http.StatusInternalServerError},
+			{status: http.StatusTooManyRequests, retryAfter: "1"},
+			{status: http.StatusNoContent, samples: 1},
+		}, BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 5})
+
+		// Every retry sends a smaller batch, like a sender that drops samples that got too old.
+		batches := map[int]*writev2.Request{1: seriesRequest(10), 2: seriesRequest(1)}
+		var attempts []int
+		stats, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(40),
+			WithWriteRefresh(func(retry int) (any, error) {
+				attempts = append(attempts, retry)
+				return batches[retry], nil
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if want := []int{1, 2}; !cmp.Equal(attempts, want) {
+			t.Fatalf("expected refresh calls for retries %v, got %v", want, attempts)
+		}
+		if len(tr.bodies) != 3 {
+			t.Fatalf("expected 3 requests, got %d", len(tr.bodies))
+		}
+		for i, want := range []int{40, 10, 1} {
+			if got := decodedSeries(t, tr.bodies[i]); got != want {
+				t.Fatalf("request %d: expected %d series, got %d", i, want, got)
+			}
+		}
+		last := batches[2]
+		if stats.Attempts != 3 || stats.Samples != 1 {
+			t.Fatalf("unexpected stats %+v", stats)
+		}
+		// The sizes are the ones of the batch that was accepted, not of the first one.
+		if stats.PayloadBytes != proto.Size(last) || stats.CompressedPayloadBytes != tr.sizes[2] {
+			t.Fatalf("expected sizes of the last batch (%d, %d), got %+v", proto.Size(last), tr.sizes[2], stats)
+		}
+		if tr.sizes[0] <= tr.sizes[1] || tr.sizes[1] <= tr.sizes[2] {
+			t.Fatalf("expected shrinking request bodies, got %v", tr.sizes)
+		}
+	})
+
+	t.Run("not called when the first attempt succeeds", func(t *testing.T) {
+		api, _ := scriptedAPI(t, []scriptedStep{{status: http.StatusNoContent, samples: 1}}, BackoffConfig{})
+		_, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(1),
+			WithWriteRefresh(func(int) (any, error) {
+				t.Error("refresh must only run before a retry")
+				return nil, ErrNothingToSend
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("not called after the last retry failed", func(t *testing.T) {
+		api, tr := scriptedAPI(t, []scriptedStep{{status: http.StatusInternalServerError}}, BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 2})
+		var calls int
+		stats, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(1),
+			WithWriteRefresh(func(int) (any, error) {
+				calls++
+				return seriesRequest(1), nil
+			}),
+		)
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if calls != 2 || len(tr.bodies) != 3 || stats.Attempts != 3 {
+			t.Fatalf("expected 2 refreshes for 3 requests, got %d refreshes, %d requests, stats %+v", calls, len(tr.bodies), stats)
+		}
+	})
+
+	t.Run("ErrNothingToSend ends the call without an error", func(t *testing.T) {
+		api, tr := scriptedAPI(t, []scriptedStep{{status: http.StatusInternalServerError, samples: 2}}, BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 5})
+		stats, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(4),
+			WithWriteRefresh(func(int) (any, error) {
+				// Every sample got too old; the sentinel may be wrapped.
+				return nil, fmt.Errorf("all %d series expired: %w", 4, ErrNothingToSend)
+			}),
+		)
+		if err != nil {
+			t.Fatalf("expected no error, got %v", err)
+		}
+		if len(tr.bodies) != 1 {
+			t.Fatalf("expected no request after the refresh gave up, got %d requests", len(tr.bodies))
+		}
+		// What the failed attempt got written is still reported.
+		if stats.Attempts != 1 || stats.Samples != 2 || stats.PayloadBytes != proto.Size(seriesRequest(4)) {
+			t.Fatalf("unexpected stats %+v", stats)
+		}
+	})
+
+	t.Run("refresh error is returned with the stats so far", func(t *testing.T) {
+		api, tr := scriptedAPI(t, []scriptedStep{{status: http.StatusInternalServerError}}, BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 5})
+		boom := errors.New("boom")
+		stats, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(1),
+			WithWriteRefresh(func(int) (any, error) { return nil, boom }),
+		)
+		if !errors.Is(err, boom) {
+			t.Fatalf("expected %v, got %v", boom, err)
+		}
+		if len(tr.bodies) != 1 || stats.Attempts != 1 {
+			t.Fatalf("expected a single attempt, got %d requests and stats %+v", len(tr.bodies), stats)
+		}
+	})
+
+	t.Run("message that cannot be encoded is an error", func(t *testing.T) {
+		for _, msg := range []any{nil, "not a proto message"} {
+			api, tr := scriptedAPI(t, []scriptedStep{{status: http.StatusInternalServerError}}, BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 5})
+			_, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(1),
+				WithWriteRefresh(func(int) (any, error) { return msg, nil }),
+			)
+			if err == nil || !strings.Contains(err.Error(), "unknown message type") {
+				t.Fatalf("msg %v: expected an unknown message type error, got %v", msg, err)
+			}
+			if len(tr.bodies) != 1 {
+				t.Fatalf("msg %v: expected no retry with a message that cannot be encoded, got %d requests", msg, len(tr.bodies))
+			}
+		}
+	})
+
+	t.Run("validation still happens before the first attempt", func(t *testing.T) {
+		api, tr := scriptedAPI(t, []scriptedStep{{status: http.StatusNoContent}}, BackoffConfig{})
+		_, err := api.Write(context.Background(), WriteV1MessageType, WriteModeStateless, seriesRequest(1),
+			WithWriteRefresh(func(int) (any, error) {
+				t.Error("refresh must not run")
+				return nil, ErrNothingToSend
+			}),
+		)
+		if err == nil {
+			t.Fatal("expected a mode validation error")
+		}
+		if len(tr.bodies) != 0 {
+			t.Fatalf("expected no request, got %d", len(tr.bodies))
+		}
+	})
+}
+
+// TestRemoteAPI_Write_RefreshConcurrent sends refreshed payloads of changing sizes from
+// many goroutines through a real HTTP server and checks the stats stay right while the
+// pooled buffers are shared. It does not prove buffers are kept out of the pool while a
+// transport may still read them, TestRemoteAPI_Write_RefreshKeepsPreviousBody does.
+func TestRemoteAPI_Write_RefreshConcurrent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		compressed, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		body, err := snappy.Decode(nil, compressed)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var req writev2.Request
+		if err := proto.Unmarshal(body, &req); err != nil {
+			t.Error(err)
+			return
+		}
+		// Fail until the batch is down to a single series, answering before the body of
+		// larger batches would have been read by a lazier server.
+		if len(req.Timeseries) > 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set(writtenSamplesHeader, "1")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	api, err := NewAPI(srv.URL,
+		WithAPIHTTPClient(srv.Client()),
+		WithAPIBackoff(BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 10}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 20 {
+				n := 4 + g + i
+				stats, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(n),
+					WithWriteRefresh(func(retry int) (any, error) {
+						return seriesRequest(max(n-retry*4, 1)), nil
+					}),
+				)
+				if err != nil {
+					t.Errorf("goroutine %d write %d: %v", g, i, err)
+					return
+				}
+				if stats.Samples != 1 || stats.PayloadBytes != proto.Size(seriesRequest(1)) {
+					t.Errorf("goroutine %d write %d: unexpected stats %+v", g, i, stats)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// lateReadTransport answers every request at once with a failure, without reading the
+// body, and hands the body to the test. A real transport can do the same when the server
+// answers before the request was sent completely.
+type lateReadTransport struct {
+	bodies []io.ReadCloser
+	fail   int // Number of requests answered with a 500 before the first 204.
+}
+
+func (l *lateReadTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	l.bodies = append(l.bodies, r.Body)
+	status := http.StatusInternalServerError
+	h := http.Header{}
+	if len(l.bodies) > l.fail {
+		status = http.StatusNoContent
+		h.Set(writtenSamplesHeader, "1")
+	}
+	return &http.Response{StatusCode: status, Status: strconv.Itoa(status), Header: h, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+}
+
+// TestRemoteAPI_Write_RefreshKeepsPreviousBody reads the body of every request only
+// after Write has finished, which is the worst case for a transport still reading after
+// Do returned. Each body must still hold the message of its own request, so Write must
+// not hand a buffer back to the pool while the request that used it may still be read.
+// It uses as many requests as Write keeps buffers for, see the next test for more.
+func TestRemoteAPI_Write_RefreshKeepsPreviousBody(t *testing.T) {
+	tr := &lateReadTransport{fail: 2}
+	api, err := NewAPI("http://remote.example",
+		WithAPIHTTPClient(&http.Client{Transport: tr}),
+		WithAPIBackoff(BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 10}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sizes := []int{5, 3, 1}
+	if _, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(sizes[0]),
+		WithWriteRefresh(func(retry int) (any, error) { return seriesRequest(sizes[retry]), nil }),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.bodies) != len(sizes) {
+		t.Fatalf("expected %d requests, got %d", len(sizes), len(tr.bodies))
+	}
+	for i, body := range tr.bodies {
+		compressed, err := io.ReadAll(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := snappy.Decode(nil, compressed)
+		if err != nil {
+			t.Fatalf("request %d: body was overwritten: %v", i, err)
+		}
+		if got := decodedSeries(t, decoded); got != sizes[i] {
+			t.Fatalf("request %d: expected %d series, got %d", i, sizes[i], got)
+		}
+	}
+}
+
+// TestRemoteAPI_Write_RefreshBoundsRetiredBuffers checks that a long retrying Write
+// does not keep one buffer per retry out of the pool.
+func TestRemoteAPI_Write_RefreshBoundsRetiredBuffers(t *testing.T) {
+	if retiredBuffers < 1 {
+		t.Fatal("the previous request body must be kept out of the pool")
+	}
+	// The bodies of requests older than retiredBuffers+1 may be reused by later ones,
+	// which is the memory bound; the newest ones must stay intact.
+	tr := &lateReadTransport{fail: 12}
+	api, err := NewAPI("http://remote.example",
+		WithAPIHTTPClient(&http.Client{Transport: tr}),
+		WithAPIBackoff(BackoffConfig{Min: time.Millisecond, Max: time.Millisecond, MaxRetries: 20}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.Write(context.Background(), WriteV2MessageType, WriteModeNone, seriesRequest(13),
+		WithWriteRefresh(func(retry int) (any, error) { return seriesRequest(13 - retry), nil }),
+	); err != nil {
+		t.Fatal(err)
+	}
+	for i := len(tr.bodies) - 1 - retiredBuffers; i < len(tr.bodies); i++ {
+		compressed, err := io.ReadAll(tr.bodies[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := snappy.Decode(nil, compressed)
+		if err != nil {
+			t.Fatalf("request %d: body was overwritten: %v", i, err)
+		}
+		if got := decodedSeries(t, decoded); got != 13-i {
+			t.Fatalf("request %d: expected %d series, got %d", i, 13-i, got)
+		}
+	}
 }

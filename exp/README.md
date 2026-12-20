@@ -31,6 +31,26 @@ Contains flexible method for building API clients, that can send remote write pr
     stats, err := remoteAPI.Write(ctx, remote.WriteV2MessageType, remote.WriteModeNone, protoWriteReq)
 ```
 
+`Write` retries on network errors, `5xx` and `429`. The returned `WriteResponseStats` also tell what the client sent: `Attempts`, and `PayloadBytes` and `CompressedPayloadBytes` of the last attempt, so a sent bytes metric needs no extra marshalling. Two write options help senders that need more control over retries:
+
+```go
+    stats, err := remoteAPI.Write(ctx, remote.WriteV2MessageType, remote.WriteModeNone, protoWriteReq,
+        // Called before every retry with the number of that retry (1 for the first retry), so the batch can be rebuilt,
+        // e.g. without samples that became too old while Write was backing off.
+        remote.WithWriteRefresh(func(retry int) (any, error) {
+            req := buildBatchWithoutOldSamples()
+            if req == nil {
+                return nil, remote.ErrNothingToSend // Write stops and returns a nil error, the data was not sent.
+            }
+            return req, nil
+        }),
+        // Called before every wait, with the status code, the Retry-After value and the real delay.
+        remote.WithWriteRetryHook(func(i remote.RetryInfo) {
+            logger.Warn("retrying remote write", "retry", i.Retry, "status", i.StatusCode, "delay", i.Delay, "err", i.Err)
+        }),
+    )
+```
+
 Also contains handler methods for applications that would like to handle and store remote write requests.
 
 ```go

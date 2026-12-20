@@ -168,6 +168,9 @@ func NewAPI(baseURL string, opts ...APIOption) (*API, error) {
 type retryableError struct {
 	error
 	retryAfter time.Duration
+	// statusCode is the HTTP status code of the failed attempt, or zero
+	// when no response was received (e.g. a network error).
+	statusCode int
 }
 
 func (r retryableError) RetryAfter() time.Duration {
@@ -179,6 +182,45 @@ type WriteOption func(o *writeOpts)
 
 type writeOpts struct {
 	retryCallback RetryCallback
+	retryHook     RetryHook
+	refresh       func(retry int) (msg any, err error)
+}
+
+// ErrNothingToSend can be returned by the function given to WithWriteRefresh to
+// stop Write early because there is nothing left worth sending. Write then
+// returns the statistics accumulated so far and a nil error.
+//
+// A nil error does not mean the data was accepted: the attempt before the refresh
+// failed, and nothing newer was sent. Callers that need to tell the two cases apart
+// should look at the returned stats, where WriteResponseStats.NoDataWritten is true
+// when the Receiver accepted nothing, or keep their own flag set in the function
+// that returns ErrNothingToSend.
+var ErrNothingToSend = errors.New("nothing to send")
+
+// RetryHook is called by Write each time a failed request is about to be retried.
+// See WithWriteRetryHook.
+type RetryHook func(info RetryInfo)
+
+// RetryInfo describes a failed request that Write is about to retry. It is passed
+// to the function given to WithWriteRetryHook.
+type RetryInfo struct {
+	// Retry is the number of the retry that is about to happen: 1 for the first
+	// retry, 2 for the second and so on. It counts retries, not requests: the
+	// request that just failed was request number Retry, as counted by
+	// WriteResponseStats.Attempts. It is the value the next request carries in its
+	// Retry-Attempt header.
+	Retry int
+	// Err is the error of the failed attempt, the same one RetryCallback gets.
+	Err error
+	// StatusCode is the HTTP status code of the failed attempt. It is zero when
+	// no response was received, e.g. on a network error.
+	StatusCode int
+	// RetryAfter is the delay requested by the server in the Retry-After header,
+	// or zero if there was none or it could not be used.
+	RetryAfter time.Duration
+	// Delay is the total time Write will wait before the next attempt: the
+	// jittered exponential backoff plus RetryAfter.
+	Delay time.Duration
 }
 
 // WithWriteRetryCallback sets a retry callback for this Write request.
@@ -186,6 +228,46 @@ type writeOpts struct {
 func WithWriteRetryCallback(callback RetryCallback) WriteOption {
 	return func(o *writeOpts) {
 		o.retryCallback = callback
+	}
+}
+
+// WithWriteRetryHook sets a hook that is invoked each time this Write request is
+// about to be retried, right before Write waits. Unlike WithWriteRetryCallback it
+// receives the HTTP status code, the Retry-After value and the delay Write will
+// actually wait. Both the callback and the hook are invoked when both are set.
+//
+// The hook runs on the goroutine that called Write, before the backoff wait. The
+// retry is delayed until it returns and Write does not notice a canceled context
+// while it runs, so the hook should not block.
+func WithWriteRetryHook(hook RetryHook) WriteOption {
+	return func(o *writeOpts) {
+		o.retryHook = hook
+	}
+}
+
+// WithWriteRefresh sets a function that is called before every retry, after the
+// backoff wait and before the request is sent again, so the caller can rebuild the
+// message. For example, a sender that drops samples older than a limit can
+// filter its batch again instead of resending stale data.
+//
+// retry is the number of the retry that is about to happen: 1 for the first
+// retry, so it is one less than the number of the request about to be sent. The
+// function is never called before the first request, which uses the msg given to
+// Write. The returned message is encoded and compressed like the one
+// given to Write, so it must be of a type Write accepts for the same
+// WriteMessageType and WriteMode.
+//
+// If the function returns ErrNothingToSend (possibly wrapped), Write stops and
+// returns the statistics accumulated so far with a nil error, see ErrNothingToSend
+// for what that means for the caller. Any other error stops Write and is returned
+// wrapped, together with the statistics so far. In both cases the sizes in the
+// statistics describe the last request that was sent, and Attempts does not count
+// the request that was never made.
+//
+// The function is called on the goroutine that called Write.
+func WithWriteRefresh(refresh func(retry int) (msg any, err error)) WriteOption {
+	return func(o *writeOpts) {
+		o.refresh = refresh
 	}
 }
 
@@ -222,51 +304,24 @@ func (r *API) Write(ctx context.Context, msgType WriteMessageType, mode WriteMod
 		return WriteResponseStats{}, err
 	}
 
-	buf := r.bufPool.Get().(*[]byte)
-
-	// Encode the payload.
-	switch m := msg.(type) {
-	case vtProtoEnabled:
-		// Use optimized vtprotobuf if supported.
-		size := m.SizeVT()
-		if cap(*buf) < size {
-			*buf = make([]byte, size)
-		} else {
-			*buf = (*buf)[:size]
-		}
-
-		if _, err := m.MarshalToSizedBufferVT(*buf); err != nil {
-			return WriteResponseStats{}, fmt.Errorf("encoding request %w", err)
-		}
-	case gogoProtoEnabled:
-		// Gogo proto if supported.
-		size := m.Size()
-		if cap(*buf) < size {
-			*buf = make([]byte, size)
-		} else {
-			*buf = (*buf)[:size]
-		}
-
-		if _, err := m.MarshalToSizedBuffer(*buf); err != nil {
-			return WriteResponseStats{}, fmt.Errorf("encoding request %w", err)
-		}
-	case proto.Message:
-		// Generic proto.
-		*buf, err = (proto.MarshalOptions{}).MarshalAppend((*buf)[:0], m)
-		if err != nil {
-			return WriteResponseStats{}, fmt.Errorf("encoding request %w", err)
-		}
-	default:
-		return WriteResponseStats{}, fmt.Errorf("unknown message type %T", m)
-	}
-
 	comprBuf := r.bufPool.Get().(*[]byte)
-	payload, err := compressPayload(comprBuf, r.opts.compression, *buf)
+	// The payload of the previous request is not reused after a refresh, because the
+	// HTTP transport may still read a request body after Do returned, e.g. when the
+	// server answers before the whole body is sent. That only holds for the request
+	// before, so at most retiredBuffers old buffers are kept, which bounds the memory
+	// of a Write that retries for long. They go back to the pool when Write returns.
+	var retired []*[]byte
+	defer func() {
+		r.bufPool.Put(comprBuf)
+		for _, b := range retired {
+			r.bufPool.Put(b)
+		}
+	}()
+
+	payload, payloadBytes, err := r.encodePayload(msg, comprBuf)
 	if err != nil {
-		return WriteResponseStats{}, fmt.Errorf("compressing %w", err)
+		return WriteResponseStats{}, err
 	}
-	r.bufPool.Put(buf)
-	defer r.bufPool.Put(comprBuf)
 
 	// Since we retry writes we need to track the total amount of accepted data
 	// across the various attempts.
@@ -279,6 +334,9 @@ func (r *API) Write(ctx context.Context, msgType WriteMessageType, mode WriteMod
 	})
 	for {
 		rs, err := r.attemptWrite(ctx, r.opts.compression, msgType, mode, payload, b.NumRetries())
+		rs.Attempts = 1
+		rs.PayloadBytes = payloadBytes
+		rs.CompressedPayloadBytes = len(payload)
 		accumulatedStats.Add(rs)
 		if err == nil {
 			// Check the case mentioned in PRW 2.0.
@@ -320,6 +378,15 @@ func (r *API) Write(ctx context.Context, msgType WriteMessageType, mode WriteMod
 		if writeOpts.retryCallback != nil {
 			writeOpts.retryCallback(retryableErr.error)
 		}
+		if writeOpts.retryHook != nil {
+			writeOpts.retryHook(RetryInfo{
+				Retry:      b.NumRetries(),
+				Err:        retryableErr.error,
+				StatusCode: retryableErr.statusCode,
+				RetryAfter: retryableErr.retryAfter,
+				Delay:      backoffDelay,
+			})
+		}
 
 		r.opts.logger.Error("failed to send remote write request; retrying after backoff", "err", err, "backoff", backoffDelay, "retries", b.NumRetries())
 		select {
@@ -328,7 +395,88 @@ func (r *API) Write(ctx context.Context, msgType WriteMessageType, mode WriteMod
 		case <-time.After(backoffDelay):
 			// Retry.
 		}
+
+		if writeOpts.refresh == nil {
+			continue
+		}
+		newMsg, err := writeOpts.refresh(b.NumRetries())
+		if err != nil {
+			if errors.Is(err, ErrNothingToSend) {
+				r.opts.logger.Debug("nothing left to send after refresh; stopping remote write retries", "retries", b.NumRetries())
+				return accumulatedStats, nil
+			}
+			return accumulatedStats, fmt.Errorf("refreshing request before retry %d: %w", b.NumRetries(), err)
+		}
+		retired = append(retired, comprBuf)
+		if len(retired) > retiredBuffers {
+			r.bufPool.Put(retired[0])
+			retired = append(retired[:0], retired[1:]...)
+		}
+		comprBuf = r.bufPool.Get().(*[]byte)
+		if payload, payloadBytes, err = r.encodePayload(newMsg, comprBuf); err != nil {
+			return accumulatedStats, err
+		}
 	}
+}
+
+// retiredBuffers is how many buffers of earlier requests Write keeps out of the
+// pool while it retries with WithWriteRefresh.
+const retiredBuffers = 2
+
+// encodePayload encodes msg and compresses the result into comprBuf. It returns
+// the compressed payload, which is backed by comprBuf, and the encoded size before
+// compression.
+func (r *API) encodePayload(msg any, comprBuf *[]byte) (payload []byte, encodedBytes int, _ error) {
+	buf := r.bufPool.Get().(*[]byte)
+	defer r.bufPool.Put(buf)
+
+	if err := encodeMessage(buf, msg); err != nil {
+		return nil, 0, err
+	}
+	payload, err := compressPayload(comprBuf, r.opts.compression, *buf)
+	if err != nil {
+		return nil, 0, fmt.Errorf("compressing %w", err)
+	}
+	return payload, len(*buf), nil
+}
+
+// encodeMessage encodes msg into buf, using the most efficient method msg supports.
+func encodeMessage(buf *[]byte, msg any) (err error) {
+	switch m := msg.(type) {
+	case vtProtoEnabled:
+		// Use optimized vtprotobuf if supported.
+		size := m.SizeVT()
+		if cap(*buf) < size {
+			*buf = make([]byte, size)
+		} else {
+			*buf = (*buf)[:size]
+		}
+
+		if _, err := m.MarshalToSizedBufferVT(*buf); err != nil {
+			return fmt.Errorf("encoding request %w", err)
+		}
+	case gogoProtoEnabled:
+		// Gogo proto if supported.
+		size := m.Size()
+		if cap(*buf) < size {
+			*buf = make([]byte, size)
+		} else {
+			*buf = (*buf)[:size]
+		}
+
+		if _, err := m.MarshalToSizedBuffer(*buf); err != nil {
+			return fmt.Errorf("encoding request %w", err)
+		}
+	case proto.Message:
+		// Generic proto.
+		*buf, err = (proto.MarshalOptions{}).MarshalAppend((*buf)[:0], m)
+		if err != nil {
+			return fmt.Errorf("encoding request %w", err)
+		}
+	default:
+		return fmt.Errorf("unknown message type %T", m)
+	}
+	return nil
 }
 
 func compressPayload(tmpbuf *[]byte, enc Compression, inp []byte) (compressed []byte, _ error) {
@@ -371,7 +519,7 @@ func (r *API) attemptWrite(ctx context.Context, compr Compression, msgType Write
 	resp, err := r.opts.client.Do(req.WithContext(ctx))
 	if err != nil {
 		// Errors from Client.Do are likely network errors, so recoverable.
-		return WriteResponseStats{}, retryableError{err, 0}
+		return WriteResponseStats{}, retryableError{error: err}
 	}
 	defer resp.Body.Close()
 
@@ -395,7 +543,7 @@ func (r *API) attemptWrite(ctx context.Context, compr Compression, msgType Write
 	err = fmt.Errorf("server returned HTTP status %s: %s", resp.Status, body)
 	if resp.StatusCode/100 == 5 ||
 		(r.opts.retryOnRateLimit && resp.StatusCode == http.StatusTooManyRequests) {
-		return rs, retryableError{err, retryAfterDuration(resp.Header.Get("Retry-After"))}
+		return rs, retryableError{error: err, retryAfter: retryAfterDuration(resp.Header.Get("Retry-After")), statusCode: resp.StatusCode}
 	}
 	return rs, err
 }

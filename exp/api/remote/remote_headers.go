@@ -287,6 +287,22 @@ type WriteResponseStats struct {
 	// processing where written headers may be omitted because validation is deferred.
 	Async bool
 
+	// The fields below are filled in by API.Write only. They describe what the client
+	// sent, not what the Receiver reported, and a WriteHandler does not use them.
+
+	// Attempts is the number of HTTP requests Write made, so 1 when there were no retries.
+	// With WithWriteRefresh and ErrNothingToSend Write can return a nil error with
+	// Samples, Histograms and Exemplars all zero, which means nothing was accepted.
+	Attempts int
+	// PayloadBytes is the size of the encoded protobuf message before compression, for
+	// the last attempt. With WithWriteRefresh it is the size of the refreshed message.
+	// After a successful Write it is the size of the data the Receiver accepted.
+	PayloadBytes int
+	// CompressedPayloadBytes is the size of the request body that was sent, after
+	// compression, for the last attempt. After a successful Write it is the number of
+	// bytes sent for the accepted request, which is what a sent bytes metric wants.
+	CompressedPayloadBytes int
+
 	// confirmed means we can trust those statistics from the point of view
 	// of the PRW 2.0 spec. When parsed from headers, it means we got at least one
 	// response header from the Receiver to confirm those numbers, meaning it must
@@ -326,9 +342,16 @@ func (s WriteResponseStats) AllSamples() int {
 
 // Add adds the given WriteResponseStats to this WriteResponseStats.
 // If this WriteResponseStats is empty, it will be replaced by the given WriteResponseStats.
+// Attempts are summed, while PayloadBytes and CompressedPayloadBytes describe the
+// latest request, so a non-zero value in rs replaces the current one.
 func (s *WriteResponseStats) Add(rs WriteResponseStats) {
 	s.confirmed = rs.confirmed
 	s.Async = s.Async || rs.Async
+	s.Attempts += rs.Attempts
+	if rs.PayloadBytes != 0 || rs.CompressedPayloadBytes != 0 {
+		s.PayloadBytes = rs.PayloadBytes
+		s.CompressedPayloadBytes = rs.CompressedPayloadBytes
+	}
 	s.Samples += rs.Samples
 	s.Histograms += rs.Histograms
 	s.Exemplars += rs.Exemplars
