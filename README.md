@@ -46,6 +46,10 @@ The
 [`examples` directory](https://github.com/prometheus/client_golang/tree/main/examples)
 contains simple examples of instrumented code.
 
+To attach trace IDs to observations as exemplars without importing a tracing
+library, see the
+[`prometheus/exemplar` package](https://pkg.go.dev/github.com/prometheus/client_golang/prometheus/exemplar).
+
 ## Pushing metrics via OpenTelemetry OTLP
 
 Applications instrumented with `client_golang` can also export their
